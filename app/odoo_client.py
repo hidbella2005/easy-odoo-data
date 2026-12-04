@@ -72,6 +72,12 @@ class OdooClient:
                 list(args),
                 kwargs,
             )
+        except OverflowError as exc:
+            raise OdooError(
+                "Odoo XML-RPC supports integers only from -2,147,483,648 to "
+                "2,147,483,647. Map large identifiers to a text field and check "
+                "integer fields for values outside this range."
+            ) from exc
         except (OSError, xmlrpc.client.ProtocolError, xmlrpc.client.Fault) as exc:
             raise OdooError(f"Odoo {model}.{method} request failed: {exc}") from exc
 

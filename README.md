@@ -7,7 +7,7 @@ Open-source ETL foundation for importing Excel, CSV, and OCR-extracted documents
 - `app/odoo_client.py`: authenticated XML-RPC client, model metadata, many2one lookup, and batch create/write.
 - `app/extractor.py`: CSV/XLS/XLSX and image/PDF extraction into pandas DataFrames.
 - `main.py`: Streamlit wizard with Odoo connection, file upload, editable preview,
-  data-quality metrics, charts, column profiling, and live field mapping.
+  data-quality metrics, conservative data cleaning, charts, column profiling, and live field mapping.
 
 ## Local setup
 
@@ -21,10 +21,14 @@ streamlit run main.py
 
 OCR dependencies are loaded only when an image or PDF is extracted. Keep Odoo credentials in `.env`, never in source control.
 
+After extracting a file, connect to Odoo, load the target model's fields, and map the source columns. Confirm the import to create records in the selected model; existing records are not updated. Related records must already exist in Odoo and are matched using the selected lookup field. Separate multiple many-to-many values with semicolons. One-to-many fields should be imported separately to avoid changing existing related records. Odoo constraints (including unique codes and registration numbers) reject duplicates.
+
 The UI guides users through four visible steps:
 
 1. Connect to Odoo.
 2. Upload and extract a CSV, Excel file, image, or PDF.
-3. Review row counts, missing values, numeric distributions, and column profiles.
+3. Review data-quality metrics and profiles, then optionally remove fully empty rows
+   and exact duplicates and trim surrounding whitespace from text cells. Missing
+   cells in other rows are preserved.
 4. Load a target Odoo model and map source columns to its fields.
 
