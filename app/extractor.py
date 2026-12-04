@@ -56,6 +56,23 @@ def extract_file(
     )
 
 
+def extract_workbook(path: str | Path) -> dict[str, pd.DataFrame]:
+    """Extract every worksheet from an Excel workbook."""
+    source = Path(path)
+    if not source.is_file():
+        raise ExtractionError(f"Source file does not exist: {source}")
+    if source.suffix.lower() not in {".xls", ".xlsx"}:
+        raise ExtractionError("Multi-sheet extraction requires an XLS or XLSX file.")
+    try:
+        sheets = pd.read_excel(source, sheet_name=None)
+    except (OSError, ValueError, ImportError, pd.errors.ParserError) as exc:
+        raise ExtractionError(f"Could not extract {source.name}: {exc}") from exc
+    return {
+        str(sheet_name): _with_source(frame, source)
+        for sheet_name, frame in sheets.items()
+    }
+
+
 def _with_source(frame: pd.DataFrame, source: Path) -> pd.DataFrame:
     result = frame.copy()
     result.columns = [str(column).strip() for column in result.columns]

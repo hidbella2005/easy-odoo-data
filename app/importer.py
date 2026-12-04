@@ -23,12 +23,16 @@ def build_import_records(
     field_metadata: dict[str, dict[str, Any]],
     relation_lookup_fields: dict[str, str],
     client: OdooClient,
+    *,
+    row_number_offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Convert mapped rows into Odoo create values and count empty rows."""
     records: list[dict[str, Any]] = []
     skipped_rows = 0
 
-    for row_number, (_, row) in enumerate(frame.iterrows(), start=2):
+    for row_number, (_, row) in enumerate(
+        frame.iterrows(), start=row_number_offset + 2
+    ):
         values: dict[str, Any] = {}
         for field_name, source_column in mapping.items():
             if field_name not in field_metadata:

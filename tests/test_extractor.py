@@ -3,7 +3,7 @@ from pathlib import Path
 import pandas as pd
 from PIL import Image
 
-from app.extractor import ExtractionError, extract_file
+from app.extractor import ExtractionError, extract_file, extract_workbook
 
 
 class FakeReader:
@@ -43,4 +43,21 @@ def test_extract_rejects_unknown_suffix(tmp_path: Path):
         assert "Unsupported file type" in str(exc)
     else:
         raise AssertionError("Expected unsupported file type error")
+
+
+def test_extract_workbook_reads_all_sheets_and_adds_source_file(tmp_path: Path):
+    source = tmp_path / "academic.xlsx"
+    with pd.ExcelWriter(source) as writer:
+        pd.DataFrame({"code": ["MGSI"]}).to_excel(
+            writer, sheet_name="programmes", index=False
+        )
+        pd.DataFrame({"code": ["MOD101"]}).to_excel(
+            writer, sheet_name="modules", index=False
+        )
+
+    sheets = extract_workbook(source)
+
+    assert list(sheets) == ["programmes", "modules"]
+    assert sheets["programmes"].loc[0, "code"] == "MGSI"
+    assert sheets["programmes"].loc[0, "source_file"] == "academic.xlsx"
 

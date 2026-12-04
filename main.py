@@ -10,7 +10,13 @@ import pandas as pd
 import streamlit as st
 
 from app.cleaner import CleaningReport, clean_dataframe
-from app.extractor import ExtractionError, extract_file
+from app.academic_importer import (
+    MODULE_MODEL,
+    PROGRAM_MODEL,
+    SCHEDULE_MODEL,
+    import_academic_data,
+)
+from app.extractor import ExtractionError, extract_file, extract_workbook
 from app.importer import build_import_records
 from app.odoo_client import OdooClient, OdooConfig, OdooError
 
@@ -24,7 +30,10 @@ def _init_state() -> None:
         "odoo_client": None,
         "odoo_fields": {},
         "odoo_fields_model": None,
+        "academic_fields": {},
         "data": None,
+        "workbook_sheets": {},
+        "workbook_source_name": None,
         "data_revision": 0,
         "cleaning_report": None,
         "source_name": None,
@@ -86,6 +95,7 @@ def _connection_panel() -> None:
                     st.session_state.connected = True
                     st.session_state.odoo_fields = {}
                     st.session_state.odoo_fields_model = None
+                    st.session_state.academic_fields = {}
                     st.session_state.related_field_metadata = {}
                     st.success(f"Connected as user #{uid}.")
                 except (OdooError, ValueError) as exc:
@@ -108,11 +118,28 @@ def _upload_panel() -> None:
     st.session_state.source_name = uploaded_file.name
     if st.button("Extract data", type="primary", use_container_width=False):
         try:
-            frame = extract_file(_save_upload(uploaded_file))
+            upload_path = _save_upload(uploaded_file)
+            if upload_path.suffix.lower() in {".xls", ".xlsx"}:
+                sheets = extract_workbook(upload_path)
+                if not sheets:
+                    raise ExtractionError("The Excel workbook contains no worksheets.")
+                frame = next(iter(sheets.values()))
+                st.session_state.workbook_sheets = sheets
+                st.session_state.workbook_source_name = uploaded_file.name
+            else:
+                frame = extract_file(upload_path)
+                st.session_state.workbook_sheets = {}
+                st.session_state.workbook_source_name = None
             st.session_state.data = frame
             st.session_state.data_revision += 1
             st.session_state.cleaning_report = None
-            st.success(f"Extracted {len(frame):,} rows and {len(frame.columns):,} columns.")
+            if st.session_state.workbook_sheets:
+                st.success(
+                    f"Extracted {len(st.session_state.workbook_sheets):,} worksheets "
+                    f"from {uploaded_file.name}."
+                )
+            else:
+                st.success(f"Extracted {len(frame):,} rows and {len(frame.columns):,} columns.")
         except ExtractionError as exc:
             st.error(str(exc))
 
@@ -129,6 +156,9 @@ def _upload_panel() -> None:
             updated = frame.copy()
             updated.loc[edited.index, edited.columns] = edited
             st.session_state.data = updated
+            sheet_names = list(st.session_state.workbook_sheets)
+            if sheet_names:
+                st.session_state.workbook_sheets[sheet_names[0]] = updated
         st.download_button(
             "Download preview as CSV",
             data=frame.to_csv(index=False).encode("utf-8"),
@@ -145,6 +175,9 @@ def _clean_current_data() -> None:
     st.session_state.data = cleaned
     st.session_state.data_revision += 1
     st.session_state.cleaning_report = report
+    sheet_names = list(st.session_state.workbook_sheets)
+    if sheet_names:
+        st.session_state.workbook_sheets[sheet_names[0]] = cleaned
 
 
 def _visualization_panel(frame: pd.DataFrame) -> None:
@@ -322,6 +355,265 @@ def _mapping_panel(frame: pd.DataFrame) -> None:
                 st.error(f"Import failed: {exc}")
 
 
+def _academic_import_panel(sheets: dict[str, pd.DataFrame]) -> None:
+    st.header("4. Programs → modules → schedules")
+    st.caption(
+        "Programs are found or created by code, modules are created or updated "
+        "by code, then schedules are created after checking the program-module link."
+    )
+    if not st.session_state.connected:
+        st.info("Connect to Odoo to configure the ordered import.")
+        return
+
+    client: OdooClient = st.session_state.odoo_client
+    models = (PROGRAM_MODEL, MODULE_MODEL, SCHEDULE_MODEL)
+    if st.button("Load academic model fields", key="load_academic_fields"):
+        try:
+            st.session_state.academic_fields = {
+                model: client.fields_get(model) for model in models
+            }
+            st.success("Loaded fields for programs, modules, and schedules.")
+        except (OdooError, ValueError) as exc:
+            st.session_state.academic_fields = {}
+            st.error(f"Could not load academic model fields: {exc}")
+
+    fields = st.session_state.academic_fields
+    if not all(model in fields for model in models):
+        st.info("Load the fields for the three Odoo models to configure this import.")
+        return
+
+    sheet_names = list(sheets)
+    program_sheet_name = _select_sheet(
+        "Programs worksheet",
+        sheet_names,
+        "academic_program_sheet",
+        ("programmes", "programs", "program"),
+    )
+    module_sheet_name = _select_sheet(
+        "Modules worksheet",
+        sheet_names,
+        "academic_module_sheet",
+        ("modules", "module"),
+    )
+    schedule_sheet_name = _select_sheet(
+        "Schedules worksheet",
+        sheet_names,
+        "academic_schedule_sheet",
+        ("horaires", "schedules", "schedule", "timetables"),
+    )
+    if len({program_sheet_name, module_sheet_name, schedule_sheet_name}) != 3:
+        st.error("Choose a different worksheet for programs, modules, and schedules.")
+        return
+
+    program_frame = sheets[program_sheet_name]
+    module_frame = sheets[module_sheet_name]
+    schedule_frame = sheets[schedule_sheet_name]
+    if any(frame.empty for frame in (program_frame, module_frame, schedule_frame)):
+        st.error("Each selected worksheet must contain at least one row.")
+        return
+    if any(
+        not any(column != "source_file" for column in frame.columns)
+        for frame in (program_frame, module_frame, schedule_frame)
+    ):
+        st.error("Each selected worksheet must contain named data columns.")
+        return
+
+    st.subheader("Programs")
+    program_code_column = _select_source_column(
+        "Program code column",
+        program_frame,
+        "academic_program_code_column",
+        ("code", "program_code", "code_filiere"),
+    )
+    program_mapping, program_lookups = _academic_field_mapping(
+        PROGRAM_MODEL,
+        program_frame,
+        fields[PROGRAM_MODEL],
+        {"code"},
+        client,
+    )
+    program_mapping["code"] = program_code_column
+
+    st.subheader("Modules")
+    module_code_column = _select_source_column(
+        "Module code column",
+        module_frame,
+        "academic_module_code_column",
+        ("code", "module_code"),
+    )
+    module_program_codes_column = _select_source_column(
+        "Module program codes column",
+        module_frame,
+        "academic_module_programs_column",
+        ("program_codes", "program_ids", "codes_filieres", "program_code"),
+    )
+    st.caption("Separate multiple program codes with commas or semicolons.")
+    module_mapping, module_lookups = _academic_field_mapping(
+        MODULE_MODEL,
+        module_frame,
+        fields[MODULE_MODEL],
+        {"code", "program_ids"},
+        client,
+    )
+    module_mapping["code"] = module_code_column
+
+    st.subheader("Schedules")
+    schedule_program_code_column = _select_source_column(
+        "Schedule program code column",
+        schedule_frame,
+        "academic_schedule_program_column",
+        ("program_code", "code_programme", "program", "code_filiere"),
+    )
+    schedule_module_code_column = _select_source_column(
+        "Schedule module code column",
+        schedule_frame,
+        "academic_schedule_module_column",
+        ("module_code", "code_module", "module"),
+    )
+    schedule_mapping, schedule_lookups = _academic_field_mapping(
+        SCHEDULE_MODEL,
+        schedule_frame,
+        fields[SCHEDULE_MODEL],
+        {"program_id", "module_id"},
+        client,
+    )
+
+    st.warning(
+        "Updating an existing module replaces its program associations with the "
+        "codes in this workbook. Schedules are create-only; importing the same "
+        "schedule rows again may create duplicates."
+    )
+    confirmed = st.checkbox(
+        "I confirm creating programs, replacing module program associations, "
+        "updating modules, and creating schedules.",
+        key="confirm_academic_import",
+    )
+    if st.button(
+        "Import programs, modules, and schedules",
+        key="run_academic_import",
+        type="primary",
+        disabled=not confirmed,
+    ):
+        try:
+            result = import_academic_data(
+                program_frame,
+                module_frame,
+                schedule_frame,
+                {
+                    PROGRAM_MODEL: program_mapping,
+                    MODULE_MODEL: module_mapping,
+                    SCHEDULE_MODEL: schedule_mapping,
+                },
+                module_program_codes_column,
+                schedule_program_code_column,
+                schedule_module_code_column,
+                fields,
+                {
+                    PROGRAM_MODEL: program_lookups,
+                    MODULE_MODEL: module_lookups,
+                    SCHEDULE_MODEL: schedule_lookups,
+                },
+                client,
+            )
+            st.success(
+                "Import complete: "
+                f"{result.programs_created:,} programs created, "
+                f"{result.programs_reused:,} programs reused, "
+                f"{result.modules_created:,} modules created, "
+                f"{result.modules_updated:,} modules updated, "
+                f"{result.schedules_created:,} schedules created."
+            )
+        except (OdooError, ValueError) as exc:
+            st.error(f"Academic import failed: {exc}")
+
+
+def _select_sheet(
+    label: str, sheet_names: list[str], key: str, aliases: tuple[str, ...]
+) -> str:
+    normalized = {name.casefold(): name for name in sheet_names}
+    default = next(
+        (normalized[alias] for alias in aliases if alias in normalized),
+        sheet_names[0],
+    )
+    return st.selectbox(label, sheet_names, index=sheet_names.index(default), key=key)
+
+
+def _select_source_column(
+    label: str,
+    frame: pd.DataFrame,
+    key: str,
+    aliases: tuple[str, ...],
+) -> str:
+    columns = [str(column) for column in frame.columns if column != "source_file"]
+    normalized = {column.casefold(): column for column in columns}
+    default = next(
+        (normalized[alias] for alias in aliases if alias in normalized),
+        columns[0],
+    )
+    return st.selectbox(label, columns, index=columns.index(default), key=key)
+
+
+def _academic_field_mapping(
+    model: str,
+    frame: pd.DataFrame,
+    fields: dict[str, dict[str, object]],
+    excluded_fields: set[str],
+    client: OdooClient,
+) -> tuple[dict[str, str], dict[str, str]]:
+    source_columns = ["(skip)"] + [
+        str(column) for column in frame.columns if column != "source_file"
+    ]
+    mapping: dict[str, str] = {}
+    relation_lookup_fields: dict[str, str] = {}
+    for field_name, metadata in fields.items():
+        if field_name in excluded_fields or metadata.get("type") == "one2many":
+            continue
+        matching_column = (
+            source_columns.index(field_name) if field_name in source_columns else 0
+        )
+        selected = st.selectbox(
+            f"{metadata.get('string', field_name)} "
+            f"({metadata.get('type', 'unknown')})",
+            source_columns,
+            index=matching_column,
+            key=f"academic_mapping_{model}_{field_name}",
+        )
+        if selected == "(skip)":
+            continue
+        if metadata.get("type") in {"many2one", "many2many"}:
+            relation = metadata.get("relation")
+            if not isinstance(relation, str) or not relation:
+                st.error(f"Odoo field {field_name!r} has no related model.")
+                continue
+            related_fields = st.session_state.related_field_metadata.get(relation)
+            if related_fields is None:
+                try:
+                    related_fields = client.fields_get(
+                        relation, attributes=("string", "type")
+                    )
+                    st.session_state.related_field_metadata[relation] = related_fields
+                except (OdooError, ValueError) as exc:
+                    st.error(f"Could not load fields for related model {relation}: {exc}")
+                    continue
+            lookup_options = ["id"] + [
+                name
+                for name, related_metadata in related_fields.items()
+                if related_metadata.get("type") in {"char", "text", "integer"}
+            ]
+            default_lookup = "code" if "code" in lookup_options else (
+                "name" if "name" in lookup_options else "id"
+            )
+            lookup_field = st.selectbox(
+                f"Find {metadata.get('string', field_name)} by",
+                lookup_options,
+                index=lookup_options.index(default_lookup),
+                key=f"academic_relation_lookup_{model}_{field_name}",
+            )
+            relation_lookup_fields[field_name] = lookup_field
+        mapping[field_name] = selected
+    return mapping, relation_lookup_fields
+
+
 def main() -> None:
     _init_state()
     _connection_panel()
@@ -331,9 +623,28 @@ def main() -> None:
     if isinstance(st.session_state.data, pd.DataFrame):
         frame = st.session_state.data
         _visualization_panel(frame)
-        _mapping_panel(frame)
+        workbook_sheets = st.session_state.workbook_sheets
+        if (
+            len(workbook_sheets) >= 3
+            and st.session_state.workbook_source_name == st.session_state.source_name
+        ):
+            import_mode = st.radio(
+                "Import mode",
+                ["Single model", "Programs → modules → schedules"],
+                key="import_mode",
+                horizontal=True,
+            )
+            if import_mode == "Programs → modules → schedules":
+                _academic_import_panel(workbook_sheets)
+            else:
+                _mapping_panel(frame)
+        else:
+            _mapping_panel(frame)
     if st.button("Reset current import"):
         st.session_state.data = None
+        st.session_state.workbook_sheets = {}
+        st.session_state.workbook_source_name = None
+        st.session_state.academic_fields = {}
         st.session_state.data_revision += 1
         st.session_state.cleaning_report = None
         st.session_state.source_name = None
