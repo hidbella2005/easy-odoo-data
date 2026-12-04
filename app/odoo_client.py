@@ -78,7 +78,11 @@ class OdooClient:
                 "2,147,483,647. Map large identifiers to a text field and check "
                 "integer fields for values outside this range."
             ) from exc
-        except (OSError, xmlrpc.client.ProtocolError, xmlrpc.client.Fault) as exc:
+        except xmlrpc.client.Fault as exc:
+            raise OdooError(
+                f"Odoo {model}.{method} request failed: {exc.faultString}"
+            ) from exc
+        except (OSError, xmlrpc.client.ProtocolError) as exc:
             raise OdooError(f"Odoo {model}.{method} request failed: {exc}") from exc
 
     def fields_get(
